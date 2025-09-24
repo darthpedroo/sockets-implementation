@@ -5,34 +5,61 @@
 #include <unistd.h>
 #include <thread>
 #include <vector>
+#include <fcntl.h>
+#include <errno.h>
 using namespace std;
 
 int MAX_CLIENTS = 5;
 int MAX_MSG_SIZE = 1024;
 vector<thread>thread_pool;
 
+void make_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) flags = 0;
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 int handle_write(int client_fd){
    while(1){
     string message;
     getline(cin, message);
     ssize_t bytes_sent = send(client_fd, message.c_str(), strlen(message.c_str()), 0);
-    if (bytes_sent == -1) {
-        cerr << "Error al enviar datos al socket" << endl;
-        return 1;
+    
+    if (bytes_sent < 0){
+        if (errno == EAGAIN || errno == EWOULDBLOCK){
+            this_thread::sleep_for(chrono::milliseconds(100));
+            continue;
+        } else {
+            perror("Error doing send");
+            return 1;
+        }
     }
    }
+   return 0;
 }
 
 int handle_recieve(int client_fd){
-    while(1){
     char buffer[MAX_MSG_SIZE];
+    while(1){
     ssize_t bytes_received = recv(client_fd, buffer, sizeof(buffer), 0);
-    if (bytes_received == -1) {
-        cerr << "Error al recibir datos del socket" << endl;
-        return 1;
+    
+    if (bytes_received > 0){
+        cout << "Respuesta del servidor: " << string(buffer, bytes_received) << endl; 
+    } else if (bytes_received == 0){
+        cout << "Servidor cerró la conexión." << endl;
+        break;
+    } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK){
+            this_thread::sleep_for(chrono::milliseconds(100));
+            continue;
+        } else {
+            perror("recv");
+            return 1;
+        }
     }
-    cout << "Respuesta del servidor: " << string(buffer, bytes_received) << endl;
+
     }
+    return 0;
 }
 
 int main(){
@@ -46,14 +73,18 @@ int main(){
     // 2. Conectamos al servidor
     sockaddr_in serverAddress;
     serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(8080);
+    serverAddress.sin_port = htons(9768);
     serverAddress.sin_addr.s_addr = INADDR_ANY;
 
-    int connect_result = connect(client_fd, (sockaddr*)&serverAddress, sizeof(serverAddress));
-    if (connect_result == -1) {
-        cerr << "Error al conectar al servidor" << endl;
+
+    if (connect(client_fd, (sockaddr*)&serverAddress, sizeof(serverAddress)) == -1) {
+        perror("connect");
+        close(client_fd);
         return 1;
     }
+
+    make_nonblocking(client_fd);
+
     thread th_write(handle_write,client_fd);
     thread th_read(handle_recieve, client_fd);
 
