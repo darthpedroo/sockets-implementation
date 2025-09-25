@@ -1,118 +1,105 @@
-#include <cstring>
 #include <iostream>
+#include <vector>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <thread>
-#include <vector>
-#include <fcntl.h>   // fcntl()
-#include <errno.h>   // errno, EAGAIN, EWOULDBLOCK
+#include <poll.h>
+#include <cstring>
 
 using namespace std;
 
-int MAX_CLIENTS = 5;
-int MAX_MSG_SIZE = 1024;
+int main() {
+    // 1️⃣ Crear socket TCP
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) {
+        perror("socket");
+        return 1;
+    }
 
-vector<thread>thread_pool;
-vector<int>client_pool;
+    // 2️⃣ Permitir reutilizar la dirección (evita error al reiniciar rápido)
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-void make_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) flags = 0;
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
+    // 3️⃣ Configurar dirección y puerto
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(6666);       // puerto 8080
+    addr.sin_addr.s_addr = INADDR_ANY; // escuchar en todas las interfaces
 
-int handle_client(int client_fd){
+    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(server_fd);
+        return 1;
+    }
 
-    char buffer[MAX_MSG_SIZE];
-    while(1){
-        
-        ssize_t bytes_received = recv(client_fd, buffer, sizeof(buffer), 0);
-        if (bytes_received > 0) {
-            cout << "Mensaje recibido del cliente: "
-                 << string(buffer, bytes_received) << endl;
+    // 4️⃣ Escuchar conexiones entrantes
+    if (listen(server_fd, 10) < 0) {
+        perror("listen");
+        close(server_fd);
+        return 1;
+    }
 
-            // Reenviar a los demás clientes
-            for (int i = 0; i < client_pool.size(); i++) {
-                if (client_pool[i] != client_fd) {
-                    ssize_t bytes_sent = send(client_pool[i], buffer, bytes_received, 0);
-                    if (bytes_sent < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            // el socket no está listo para escribir
-                            continue;
+    cout << "Servidor escuchando en puerto 8080..." << endl;
+
+    // 5️⃣ Vector de pollfd: el primer elemento es siempre server_fd
+    vector<pollfd> fds;
+    fds.push_back({server_fd, POLLIN, 0}); // queremos saber si hay nuevas conexiones
+
+    char buffer[1024]; // buffer para recibir mensajes
+
+    while (true) {
+        // 6️⃣ Llamar a poll() para ver qué sockets tienen actividad
+        int ret = poll(fds.data(), fds.size(), 1000); // timeout de 1000 ms
+        if (ret < 0) {
+            perror("poll");
+            break;
+        } else if (ret == 0) {
+            continue; // timeout, no pasó nada
+        }
+
+        // 7️⃣ Recorrer todos los sockets en fds
+        for (size_t i = 0; i < fds.size(); i++) {
+            // Si este socket tiene datos para leer
+            if (fds[i].revents & POLLIN) {
+                cout << "revents" << fds[i].revents << endl;
+                cout << "events" << fds[i].events << endl;
+                cout << "fd" << fds[i].fd << endl;
+
+                // 🔹 Caso A: nueva conexión entrante
+                if (fds[i].fd == server_fd) {
+                    int client_fd = accept(server_fd, nullptr, nullptr);
+                    if (client_fd >= 0) {
+                        cout << "Nuevo cliente conectado: fd=" << client_fd << endl;
+                        // agregar el cliente al vector para vigilarlo
+                        fds.push_back({client_fd, POLLIN, 0});
+                    }
+
+                // 🔹 Caso B: mensaje de un cliente existente
+                } else {
+                    ssize_t n = recv(fds[i].fd, buffer, sizeof(buffer), 0);
+                    if (n > 0) {
+                        // Mostrar mensaje recibido
+                        cout << "Cliente " << fds[i].fd << " dice: " << string(buffer, n) << endl;
+
+                        // Reenviar a todos los demás clientes (mini chat)
+                        for (auto &pfd : fds) {
+                            if (pfd.fd != server_fd && pfd.fd != fds[i].fd) {
+                                send(pfd.fd, buffer, n, 0);
+                            }
                         }
-                        cerr << "Error al enviar datos al socket" << endl;
-                        return 1;
+
+                    } else {
+                        // Cliente se desconectó
+                        cout << "Cliente " << fds[i].fd << " desconectado." << endl;
+                        close(fds[i].fd);
+                        fds.erase(fds.begin() + i);
+                        i--; // ajustar índice después de eliminar
                     }
                 }
             }
-        } else if (bytes_received == 0) {
-            cout << "Cliente desconectado." << endl;
-            break;
-        } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                // No hay datos ahora, esperamos un poco
-                this_thread::sleep_for(chrono::milliseconds(100));
-                continue;
-            } else {
-                cerr << "Error al recibir datos del socket" << endl;
-                break;
-            }
         }
     }
-    close(client_fd);
 
-}
-
-int main(){
-    int server_socket = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_socket == -1) {
-        cerr << "Error al crear el socket" << endl;
-        return 1;
-    }
-    make_nonblocking(server_socket);
-    sockaddr_in serverAddress;
-    serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(9768);
-    serverAddress.sin_addr.s_addr = INADDR_ANY;
-
-    int bind_result = ::bind(server_socket, (struct sockaddr*)& serverAddress,
-sizeof(serverAddress));
-
-    if (bind_result < 0) {
-        cerr << "Error al vincular el socket" << endl;
-        return 1;
-    }
-
-    int listen_result = listen(server_socket, MAX_CLIENTS); // 5 es el número máximo de conexiones en cola
-    if (listen_result < 0) {
-        cerr << "Error al escuchar en el socket" << endl;
-        return 1;
-    } else {
-        cout << "Escuchando en el socket..." << endl;
-    }
-
-    while(1){
-        int client_fd = accept(server_socket, nullptr, nullptr);
-
-        if (client_fd < 0){
-            if (errno == EAGAIN || errno == EWOULDBLOCK){
-                this_thread::sleep_for(chrono::milliseconds(200));
-                continue;
-            } else {
-                cerr << "Error al aceptar  la conexion" << endl;
-                break;
-            }
-        }
-        make_nonblocking(client_fd);
-        client_pool.push_back(client_fd);
-        cout << "Nuevo cliente conectado: fd=" << client_fd << endl;
-        thread th = thread(handle_client, client_fd);
-        thread_pool.push_back(move(th));
-    }
-    close(server_socket);
-    for (auto& th: thread_pool) {
-            if (th.joinable()) { th.join(); }
-        }    
+    close(server_fd);
     return 0;
 }

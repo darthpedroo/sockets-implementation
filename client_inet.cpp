@@ -1,95 +1,83 @@
-#include <cstring>
 #include <iostream>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <thread>
+#include <poll.h>
+#include <cstring>
 #include <vector>
-#include <fcntl.h>
-#include <errno.h>
+
 using namespace std;
 
-int MAX_CLIENTS = 5;
-int MAX_MSG_SIZE = 1024;
-vector<thread>thread_pool;
-
-void make_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) flags = 0;
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-int handle_write(int client_fd){
-   while(1){
-    string message;
-    getline(cin, message);
-    ssize_t bytes_sent = send(client_fd, message.c_str(), strlen(message.c_str()), 0);
-    
-    if (bytes_sent < 0){
-        if (errno == EAGAIN || errno == EWOULDBLOCK){
-            this_thread::sleep_for(chrono::milliseconds(100));
-            continue;
-        } else {
-            perror("Error doing send");
-            return 1;
-        }
-    }
-   }
-   return 0;
-}
-
-int handle_recieve(int client_fd){
-    char buffer[MAX_MSG_SIZE];
-    while(1){
-    ssize_t bytes_received = recv(client_fd, buffer, sizeof(buffer), 0);
-    
-    if (bytes_received > 0){
-        cout << "Respuesta del servidor: " << string(buffer, bytes_received) << endl; 
-    } else if (bytes_received == 0){
-        cout << "Servidor cerró la conexión." << endl;
-        break;
-    } else {
-        if (errno == EAGAIN || errno == EWOULDBLOCK){
-            this_thread::sleep_for(chrono::milliseconds(100));
-            continue;
-        } else {
-            perror("recv");
-            return 1;
-        }
-    }
-
-    }
-    return 0;
-}
-
-int main(){
-    // 1. Creamos el socket
+int main() {
+    // 1️⃣ Crear socket TCP
     int client_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (client_fd == -1) {
-        cerr << "Error al crear el socket" << endl;
+    if (client_fd < 0) {
+        perror("socket");
         return 1;
     }
 
-    // 2. Conectamos al servidor
-    sockaddr_in serverAddress;
-    serverAddress.sin_family = AF_INET;
-    serverAddress.sin_port = htons(9768);
-    serverAddress.sin_addr.s_addr = INADDR_ANY;
+    // 2️⃣ Configurar dirección del servidor
+    sockaddr_in serverAddr{};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_port = htons(6666);           // puerto del servidor
+    serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // 127.0.0.1
 
-
-    if (connect(client_fd, (sockaddr*)&serverAddress, sizeof(serverAddress)) == -1) {
+    // 3️⃣ Conectar al servidor
+    if (connect(client_fd, (sockaddr*)&serverAddr, sizeof(serverAddr)) < 0) {
         perror("connect");
         close(client_fd);
         return 1;
     }
 
-    make_nonblocking(client_fd);
+    cout << "Conectado al servidor en 127.0.0.1:8080" << endl;
 
-    thread th_write(handle_write,client_fd);
-    thread th_read(handle_recieve, client_fd);
+    // 4️⃣ Configurar pollfd para stdin y socket
+    vector<pollfd> fds;
+    
+    fds.push_back({STDIN_FILENO, POLLIN, 0}); // teclado
+    fds.push_back({client_fd, POLLIN, 0});    // socket
 
-    if(th_write.joinable()) th_write.join();
-    if(th_read.joinable()) th_read.join();
+    char buffer[1024];
+
+    while (true) {
+        // 5️⃣ Esperar a que haya datos en stdin o socket
+        int ret = poll(fds.data(), fds.size(), 1000);
+        if (ret < 0) {
+            perror("poll");
+            break;
+        } else if (ret == 0) {
+            continue; // timeout
+        }
+
+        // 6️⃣ Revisar cada descriptor
+        for (auto &pfd : fds) {
+            if (pfd.revents & POLLIN) {
+
+                // 🔹 Caso A: datos desde el teclado
+                if (pfd.fd == STDIN_FILENO) {
+                    string msg;
+                    getline(cin, msg);
+                    if (msg == "exit") {
+                        cout << "Saliendo..." << endl;
+                        close(client_fd);
+                        return 0;
+                    }
+                    send(client_fd, msg.c_str(), msg.size(), 0);
+
+                // 🔹 Caso B: datos desde el servidor
+                } else if (pfd.fd == client_fd) {
+                    ssize_t n = recv(client_fd, buffer, sizeof(buffer), 0);
+                    if (n > 0) {
+                        cout << "Servidor: " << string(buffer, n) << endl;
+                    } else {
+                        cout << "Servidor desconectado." << endl;
+                        close(client_fd);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
 
     close(client_fd);
     return 0;
